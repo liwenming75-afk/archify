@@ -17,6 +17,7 @@ function loadCommandModules() {
     import('./cli/artifact-commands.mjs'),
     import('./cli/browser-evidence.mjs'),
     import('./cli/finalize-command.mjs'),
+    import('./cli/import-command.mjs'),
     import('./cli/maintenance-commands.mjs'),
   ]);
 }
@@ -182,6 +183,7 @@ async function dispatchCommand(command, args) {
     { commandCheck, commandExportSvg, commandPatch, commandPreview, commandRender, commandValidate },
     { commandBrowserCheck, commandVisualCheck },
     { commandFinalize },
+    { commandImport },
     { commandBrands, commandDemo, commandExamples, commandGuide, commandMigrate },
   ] = modules;
 
@@ -228,6 +230,9 @@ async function dispatchCommand(command, args) {
         process.exitCode = result.status ?? 1;
         break;
       }
+      case 'import':
+        await commandImport(args);
+        break;
       case 'render':
         commandRender(args);
         break;
