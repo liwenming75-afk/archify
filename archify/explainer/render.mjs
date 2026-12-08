@@ -56,7 +56,7 @@ export function renderExplainer(document, options = {}) {
   const assets = preparedSources.assets || {};
   const diagrams = preparedDiagrams.diagrams || preparedDiagrams;
   const sourceSha256 = hash(sourceText);
-  const revision = computeExplainerRevision({document,sourceText,preparedSources,preparedDiagrams,dependencies:preparedBundle?.dependencies});
+  let revision = computeExplainerRevision({document,sourceText,preparedSources,preparedDiagrams,dependencies:preparedBundle?.dependencies});
   const footnotes = [];
   const citations = new Map();
   const inline = (text, panelId, blockId) => renderInline(String(text ?? ''), {document,sources,diagrams,panelId,blockId,footnotes,citations});
@@ -147,6 +147,9 @@ export function renderExplainer(document, options = {}) {
   if (!preparedBundle) bundle.digest = hash(JSON.stringify(bundle));
   if (bundle.sourceText !== sourceText || JSON.stringify(bundle.document) !== JSON.stringify(document)) throw new Error('Prepared bundle differs from rendered source or canonical document.');
   const page = portableBundle(bundle, pageDirectory || bundle.baseDir || (bundle.sourcePath && path.dirname(bundle.sourcePath)));
+  revision = computeExplainerRevision(page);
+  manifest.revision = revision;
+  manifest.sourceSha256 = page.source?.sha256 ?? sourceSha256;
   manifest.diagnostics = page.diagnostics;
   manifest.dependencies = (page.dependencies || []).map(({contentBase64,...entry})=>entry);
   return `<!doctype html>\n<html lang="${escape(locale)}" data-style="${escape(document.meta.style || 'clean')}" data-archify-artifact="explainer" data-artifact="${escape(document.meta.id)}" data-revision="${revision}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="description" content="${escape(document.answer.summary)}"><title>${escape(titleText)} · Archify</title><link rel="icon" type="image/svg+xml" href="${favicon}"><style>${css}</style>${softwareNoticesHtml}</head><body><a class="skip-link" href="#board">${english?'Skip to content':'跳至正文'}</a><div class="shell"><header class="masthead" data-title="${escape(titleText)}"><h1>${titleHtml}</h1><div class="tools interactive"><div class="theme-controls" role="group" aria-label="${english?'Theme':'主题'}">${['auto','light','dark'].map(theme=>`<button type="button" data-theme-choice="${theme}" aria-pressed="${theme === 'auto'}">${words[theme]}</button>`).join('')}</div><div class="tool-menu style-menu"><button type="button" class="tool-button" data-style-toggle aria-haspopup="menu" aria-expanded="false" aria-label="${words.style}"><span class="style-swatch" data-swatch="${escape(document.meta.style || 'clean')}"></span><span data-style-label>${words.styles[document.meta.style || 'clean']}</span>${icons.chevron}</button><div class="menu-options style-options" role="menu" aria-label="${words.style}" hidden>${['clean','editorial','product','swiss'].map(style=>`<button type="button" role="menuitemradio" aria-checked="${style === (document.meta.style || 'clean')}" data-style-choice="${style}" tabindex="-1"><span class="style-swatch" data-swatch="${style}"></span><span>${words.styles[style]}</span>${icons.check}</button>`).join('')}</div></div><div class="tool-menu export-menu"><button type="button" class="tool-button" data-export-toggle aria-haspopup="menu" aria-expanded="false">${icons.export}<span>${words.export}</span>${icons.chevron}</button><div class="menu-options" role="menu" aria-label="${words.export}" hidden><p class="menu-label" role="presentation">${words.image}</p>${[['png','PNG'],['webp','WebP'],['jpeg','JPG']].map(([format,label],index)=>`<button type="button" role="menuitem" tabindex="-1" data-export-image="${format}" aria-label="${words.image} ${label}">${icons.image}<span>${label}</span><small>${words.imageHints[index]}</small></button>`).join('')}<hr role="separator"><button type="button" role="menuitem" tabindex="-1" data-print>${icons.print}<span>${words.print}</span></button></div></div></div></header><main id="board"><div class="board">${panels}</div></main><footer>${footnotesHtml}<section class="sources"><h2>${words.sources}</h2><ol>${sourceList}</ol></section>${colophon}</footer></div><dialog class="viewer-dialog" id="diagram-dialog" aria-labelledby="diagram-dialog-title"><header><h2 id="diagram-dialog-title"></h2><button type="button" class="viewer-close" data-close-diagram>${icons.close}<span>${words.close}</span><kbd>Esc</kbd></button></header><p class="dialog-loading" role="status">${words.loading}</p></dialog><div id="toast" role="status" aria-live="polite"></div><script type="application/json" id="archify-explainer-prepared">${json(packPageBundle(page))}</script><script type="application/json" id="explainer-manifest">${json(manifest)}</script><script type="application/json" id="explainer-reader-words">${json(words)}</script><script id="explainer-reader">${js}</script></body></html>`;
@@ -159,27 +162,73 @@ function portableChecks(checks) {
   return {...checks,check};
 }
 
-// A page is shared, so the draft it carries names local files relative to the page, never by absolute
-// path: the reader sees no author directories. `patch explainer` resolves them against the page again.
-function portableBundle({inputPath: _executionInput, ...bundle}, directory) {
-  // The child delivery validates this execution-only binding, but a shared page
-  // must retain only the original draft origin for later edits.
-  if (!directory) return _executionInput === undefined ? bundle : {...bundle,digest:hash(JSON.stringify({...bundle,digest:undefined}))};
+// A page is shared, so it carries only what a reader needs to check it: cited
+// excerpts, plotted series and draft-free metadata. The draft itself
+// (sourceText/sourceMap/sourcePath/diagnostics) never leaves the author's
+// machine; `patch explainer` re-reads it from the draft file next to the page.
+export function portableBundle({inputPath: _executionInput, sourceText: _draftText, sourceMap: _draftMap, sourcePath: _draftPath, diagnostics: _draftDiagnostics, ...bundle}, directory) {
+  const page = {...bundle, draftOmitted: true};
+  const charts = page.preparedSources?.charts || {};
+  const sources = page.preparedSources?.sources || {};
+  const rewrittenSources = {...sources};
+  let sourcesChanged = false;
+  const frozenIdentity = text => ({sha256: hash(text), bytes: Buffer.byteLength(text)});
+  page.dependencies = (page.dependencies || []).map(entry => {
+    if (entry?.kind === 'data' && typeof charts[entry.id] === 'string') {
+      // Bind the chart to its plotted series, not the raw data file: the series
+      // already carries every plotted value, and the raw columns (including
+      // unplotted ones) must not travel with the page.
+      const series = charts[entry.id];
+      return {...entry, ...frozenIdentity(series), contentBase64: Buffer.from(series, 'utf8').toString('base64'), series: true};
+    }
+    if (entry?.kind === 'repository' && typeof sources[entry.id]?.text === 'string') {
+      // A dependency frozen from an older prepared bundle may still carry the
+      // whole file; rebind it to the cited excerpt (and keep the prepared
+      // source identity in agreement, since check binds the two).
+      const excerpt = sources[entry.id].text;
+      const frozen = {...frozenIdentity(excerpt), contentBase64: Buffer.from(excerpt, 'utf8').toString('base64')};
+      if (entry.sha256 !== frozen.sha256 || entry.bytes !== frozen.bytes) {
+        rewrittenSources[entry.id] = {...sources[entry.id], sha256: frozen.sha256, bytes: frozen.bytes};
+        sourcesChanged = true;
+      }
+      return {...entry, ...frozen};
+    }
+    return entry;
+  });
+  if (sourcesChanged && page.preparedSources) {
+    page.preparedSources = {...page.preparedSources, sources: rewrittenSources};
+  }
+  if (!directory) {
+    page.digest = hash(JSON.stringify({...page, digest: undefined}));
+    return page;
+  }
   const local = value => {
     if (typeof value !== 'string') return value;
     const paths = path.win32.isAbsolute(value) && !path.posix.isAbsolute(value) ? path.win32 : path;
-    if (!paths.isAbsolute(value)) return value;
-    const relative = paths.relative(directory, value);
+    const absolute = paths.isAbsolute(value) ? value : paths.resolve(directory, value);
+    const relative = paths.relative(directory, absolute);
     // Different Windows volumes have no relative path. Frozen content stays usable;
     // a missing origin must not be mistaken for the output directory during patching.
-    return paths.isAbsolute(relative) ? null : relative || '.';
+    if (paths.isAbsolute(relative)) return null;
+    if (relative.split(paths.sep).includes('..')) {
+      // A path that climbs out of the shared page into an author's home directory
+      // names private directories. Keep normal relative resolution inside the
+      // project; block only escapes into a home the page does not live under.
+      const home = homePrefix(absolute);
+      if (home && !directory.replace(/\\/g, '/').startsWith(home)) return null;
+    }
+    return relative || '.';
   };
-  const subject = entry => entry?.subject ? {...entry,subject:{...entry.subject,...('input' in entry.subject ? {input:local(entry.subject.input)} : {}),...('output' in entry.subject ? {output:local(entry.subject.output)} : {})}} : entry;
-  const page = {...bundle,sourcePath:local(bundle.sourcePath),...('baseDir' in bundle ? {baseDir:local(bundle.baseDir)} : {}),
-    preparedDiagrams:{...bundle.preparedDiagrams,diagrams:Object.fromEntries(Object.entries(bundle.preparedDiagrams?.diagrams || {}).map(([id,diagram])=>[id,{...diagram,checks:portableChecks(diagram.checks)}]))},
-    dependencies:(bundle.dependencies || []).map(entry=>entry.path ? {...entry,path:local(entry.path)} : entry),diagnostics:(bundle.diagnostics || []).map(subject)};
-  page.digest = hash(JSON.stringify({...page,digest:undefined}));
-  return page;
+  const page2 = {...page, ...(('baseDir' in page) ? {baseDir: local(page.baseDir)} : {}), preparedDiagrams: {...page.preparedDiagrams, diagrams: Object.fromEntries(Object.entries(page.preparedDiagrams?.diagrams || {}).map(([id, diagram]) => [id, {...diagram, checks: portableChecks(diagram.checks)}]))}, dependencies: (page.dependencies || []).map(entry => entry.path ? {...entry, path: local(entry.path)} : entry)};
+  page2.digest = hash(JSON.stringify({...page2, digest: undefined}));
+  return page2;
+}
+
+// The leading /Users/<name> or /home/<name> (or <drive>:/Users/<name>) of a path, if any.
+function homePrefix(value) {
+  const posix = value.replace(/\\/g, '/');
+  const match = /^(?:[A-Za-z]:)?(\/(?:Users|home)\/[^/]+)/.exec(posix);
+  return match ? match[1] : null;
 }
 
 // Prefix native SVG identifiers in the preview only. Original native HTML is frozen above.
